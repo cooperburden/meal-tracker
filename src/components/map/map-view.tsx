@@ -10,7 +10,8 @@ import type mapboxgl from "mapbox-gl";
 import type { LocationStats } from "@/lib/map-data";
 import type { HomeLocationStats } from "@/lib/home-data";
 import { getUserLocation } from "@/lib/geolocation";
-import { applyAppleMapsDarkTheme } from "@/lib/mapbox-theme";
+import { applyAppleMapsDarkTheme, applySnapMapLightTheme } from "@/lib/mapbox-theme";
+import { getCurrentTheme, onThemeChange, type Theme } from "@/lib/theme";
 import { updatePinPosition } from "@/app/(app)/actions";
 import { MapPinContent } from "./map-pin";
 import { HomePinContent } from "./home-pin";
@@ -21,6 +22,16 @@ import { HomeLocationSheet } from "./home-location-sheet";
 const MAPBOX_TOKEN = process.env.NEXT_PUBLIC_MAPBOX_TOKEN;
 const LABEL_ZOOM_THRESHOLD = 13;
 const USER_LOCATION_ZOOM = 13;
+
+const MAP_STYLES: Record<Theme, string> = {
+  dark: "mapbox://styles/mapbox/dark-v11",
+  light: "mapbox://styles/mapbox/light-v11",
+};
+
+function applyMapTheme(map: mapboxgl.Map, theme: Theme) {
+  if (theme === "light") applySnapMapLightTheme(map);
+  else applyAppleMapsDarkTheme(map);
+}
 
 // Utah County, UT — default view when location access isn't available and
 // there's nothing to fit bounds to.
@@ -99,7 +110,7 @@ export function MapView({
 
       const map = new mapboxgl.Map({
         container: containerRef.current,
-        style: "mapbox://styles/mapbox/dark-v11",
+        style: MAP_STYLES[getCurrentTheme()],
         center: DEFAULT_CENTER,
         zoom: DEFAULT_ZOOM,
       });
@@ -112,7 +123,7 @@ export function MapView({
       map.on("load", () => {
         if (cancelled) return;
 
-        applyAppleMapsDarkTheme(map);
+        applyMapTheme(map, getCurrentTheme());
 
         locations.forEach((loc) => {
           const el = document.createElement("div");
@@ -338,6 +349,19 @@ export function MapView({
     // Marker set is built once from the initial `locations` prop — a full
     // rebuild on every data change isn't needed for this app's data volume.
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Live theme toggle: swap the Mapbox base style and reapply the custom
+  // paint overrides. Markers are a separate layer from the style in
+  // mapbox-gl-js and survive `setStyle` untouched, so only the style/paint
+  // needs redoing here.
+  useEffect(() => {
+    return onThemeChange((theme) => {
+      const map = mapRef.current;
+      if (!map) return;
+      map.setStyle(MAP_STYLES[theme]);
+      map.once("style.load", () => applyMapTheme(map, theme));
+    });
   }, []);
 
   useEffect(() => {

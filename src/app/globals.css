@@ -12,6 +12,19 @@
   --danger: #f87171;
 }
 
+/* Light palette — cream/pastel, modeled on Snapchat's map styling. */
+:root[data-theme="light"] {
+  --background: #f3efe0;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --border: #ddd4b8;
+  --foreground: #2b2a22;
+  --muted: #78715c;
+  --accent: #1f9d63;
+  --accent-foreground: #ffffff;
+  --danger: #dc2626;
+}
+
 @theme inline {
   --color-background: var(--background);
   --color-surface: var(--surface);
@@ -29,6 +42,10 @@
 html {
   background: var(--background);
   color-scheme: dark;
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
 }
 
 body {
