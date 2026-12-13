@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { Pencil, Plus, X } from "lucide-react";
 import type { HomeLocationStats } from "@/lib/home-data";
+import { PhotoThumbnails } from "@/components/photo-gallery";
 import { formatDate } from "@/lib/format";
 
 export function HomeLocationSheet({
@@ -66,17 +67,11 @@ export function HomeLocationSheet({
                   </div>
                   {meal.notes && <p className="mt-1 text-xs text-muted">{meal.notes}</p>}
                   {meal.photos.length > 0 && (
-                    <div className="mt-2 flex gap-2 overflow-x-auto">
-                      {meal.photos.map((url) => (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          key={url}
-                          src={url}
-                          alt={`Meal at ${location.name}`}
-                          className="h-24 w-24 shrink-0 rounded-lg object-cover"
-                        />
-                      ))}
-                    </div>
+                    <PhotoThumbnails
+                      photos={meal.photos}
+                      alt={`Meal at ${location.name}`}
+                      className="mt-2 flex gap-2 overflow-x-auto"
+                    />
                   )}
                 </>
               );

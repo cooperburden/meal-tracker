@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { Pencil, X } from "lucide-react";
 import type { RestaurantStats } from "@/lib/stats-data";
+import { PhotoThumbnails } from "@/components/photo-gallery";
 import { formatDate, formatMoney } from "@/lib/format";
 
 export function RestaurantSheet({
@@ -56,17 +57,7 @@ export function RestaurantSheet({
           {restaurant.photos.length > 0 && (
             <div>
               <p className="mb-2 text-xs uppercase tracking-wide text-muted">Photos</p>
-              <div className="flex gap-2 overflow-x-auto">
-                {restaurant.photos.map((url) => (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    key={url}
-                    src={url}
-                    alt={`Meal at ${restaurant.restaurantName}`}
-                    className="h-24 w-24 shrink-0 rounded-lg object-cover"
-                  />
-                ))}
-              </div>
+              <PhotoThumbnails photos={restaurant.photos} alt={`Meal at ${restaurant.restaurantName}`} />
             </div>
           )}
 
