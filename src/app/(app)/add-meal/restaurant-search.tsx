@@ -2,30 +2,47 @@
 
 import { useEffect, useRef, useState } from "react";
 import { importLibrary, setOptions } from "@googlemaps/js-api-loader";
-import { MapPin, X } from "lucide-react";
+import { Loader2, MapPin, Search, X } from "lucide-react";
 import { getUserLocation } from "@/lib/geolocation";
 import type { SelectedRestaurant } from "@/lib/meal-types";
 
 const GOOGLE_PLACES_API_KEY = process.env.NEXT_PUBLIC_GOOGLE_PLACES_API_KEY;
 
-// Utah County, UT — fallback restriction if the browser can't get the
-// user's current location (denied/unsupported), so results aren't unbiased
-// globally.
-const UTAH_COUNTY_BOUNDS = {
-  south: 39.9,
-  west: -112.05,
-  north: 40.5,
-  east: -111.4,
-};
-
-// A soft `locationBias` isn't enough for dense chains (Chipotle, Chick-fil-A,
-// etc.) — Google still ranked locations 25+ miles away above ones a few
-// blocks from the pinned/current spot, confirmed by testing "chipotle" near
-// Orem and getting Sandy and Salt Lake City ahead of the actual Orem
-// location. A hard `locationRestriction` (a bounding box that excludes
-// anything outside it entirely) fixes this — confirmed the same query then
-// correctly surfaces Provo/Pleasant Grove/Orem/Vineyard only.
+// Default search: a hard `locationRestriction` box around the user (or the
+// dropped pin). A soft `locationBias` alone isn't enough for dense chains
+// (Chipotle, Chick-fil-A, etc.) — Google ranked locations 25+ miles away
+// above ones a few blocks away. The box (~6 miles each way) keeps "chick fil
+// a" showing the closest ones.
 const NEARBY_RESTRICTION_DEGREES = 0.08;
+
+// "Everywhere" search: no box, just a soft bias toward the user so the text
+// (e.g. "chick fil a salt lake", "oakwood kitchen draper") decides where.
+// Used when the query names a city, when the nearby search finds nothing, or
+// when the user taps "Search farther away".
+const WIDE_BIAS_RADIUS_METERS = 50_000;
+const FAR_AWAY_MILES = 150;
+
+// Typing one of these switches straight to the "everywhere" search, since the
+// user is clearly naming somewhere other than right here.
+const PLACE_NAMES = [
+  "salt lake", "slc", "draper", "sandy", "lehi", "provo", "orem", "vineyard", "american fork",
+  "pleasant grove", "lindon", "saratoga springs", "eagle mountain", "spanish fork", "springville",
+  "payson", "mapleton", "highland", "alpine", "cedar hills", "bluffdale", "riverton", "herriman",
+  "south jordan", "west jordan", "midvale", "murray", "millcreek", "holladay", "cottonwood heights",
+  "taylorsville", "west valley", "south salt lake", "sugar house", "bountiful", "farmington",
+  "layton", "kaysville", "centerville", "ogden", "logan", "park city", "heber", "midway",
+  "st george", "st. george", "cedar city", "moab", "tooele", "magna", "kearns", "west haven",
+  "clearfield", "roy", "santaquin", "salem", "nephi",
+];
+
+function mentionsPlaceName(query: string) {
+  const q = ` ${query.toLowerCase().replace(/[^a-z. ]+/g, " ").replace(/\s+/g, " ")} `;
+  return PLACE_NAMES.some((name) => q.includes(` ${name} `));
+}
+
+// Utah County center — fallback search center if the browser can't get the
+// user's current location (denied/unsupported).
+const UTAH_COUNTY_CENTER = { lat: 40.2, lng: -111.72 };
 
 function boundsAround(center: { lat: number; lng: number }, deg: number) {
   return {
@@ -46,6 +63,20 @@ function boundsAround(center: { lat: number; lng: number }, deg: number) {
 // queries like "chi" before this was added.
 const RESTAURANT_TYPES = ["restaurant", "fast_food_restaurant", "cafe", "bakery", "meal_takeaway"];
 
+// Each search request counts against the Google project's daily
+// autocomplete quota, so wait for a pause in typing and a few letters.
+const DEBOUNCE_MS = 350;
+const MIN_QUERY_LENGTH = 3;
+
+let googleOptionsSet = false;
+function loadPlacesLibrary() {
+  if (!googleOptionsSet) {
+    setOptions({ key: GOOGLE_PLACES_API_KEY! });
+    googleOptionsSet = true;
+  }
+  return importLibrary("places");
+}
+
 export function RestaurantSearch({
   value,
   onChange,
@@ -61,6 +92,15 @@ export function RestaurantSearch({
   return <PlacesAutocomplete value={value} onChange={onChange} biasLocation={biasLocation} />;
 }
 
+type Suggestion = {
+  prediction: google.maps.places.PlacePrediction;
+  mainText: string;
+  secondaryText: string;
+  miles: number | null;
+};
+
+type SearchError = "quota" | "other" | null;
+
 function PlacesAutocomplete({
   value,
   onChange,
@@ -70,86 +110,196 @@ function PlacesAutocomplete({
   onChange: (restaurant: SelectedRestaurant | null) => void;
   biasLocation?: { lat: number; lng: number } | null;
 }) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const onChangeRef = useRef(onChange);
-  const [error, setError] = useState(false);
+  const [query, setQuery] = useState("");
+  const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<SearchError>(null);
+  // Set when the user taps "Search farther away"; cleared when the query is
+  // emptied so the next search starts nearby again.
+  const [forceWide, setForceWide] = useState(false);
+  // Whether the results on screen came from the "everywhere" search.
+  const [showingWide, setShowingWide] = useState(false);
+  const [gpsLocation, setGpsLocation] = useState<{ lat: number; lng: number } | null>(null);
+  const sessionTokenRef = useRef<google.maps.places.AutocompleteSessionToken | null>(null);
+  const requestIdRef = useRef(0);
 
+  // A dropped pin is a deliberate, precise choice — prefer it over GPS.
   useEffect(() => {
-    onChangeRef.current = onChange;
-  });
-
-  useEffect(() => {
+    if (biasLocation) return;
     let cancelled = false;
-    let element: google.maps.places.PlaceAutocompleteElement | undefined;
-    setOptions({ key: GOOGLE_PLACES_API_KEY! });
-
-    importLibrary("places")
-      .then(({ PlaceAutocompleteElement }) => {
-        if (cancelled || !containerRef.current) return;
-
-        element = new PlaceAutocompleteElement({
-          includedPrimaryTypes: RESTAURANT_TYPES,
-          locationRestriction: biasLocation
-            ? boundsAround(biasLocation, NEARBY_RESTRICTION_DEGREES)
-            : UTAH_COUNTY_BOUNDS,
-        });
-        element.className = "w-full";
-
-        // A dropped pin is a deliberate, precise choice — prefer it over GPS
-        // and skip the live re-restriction entirely when one is set.
-        // Otherwise, restrict to the user's actual current location once we
-        // have it — this resolves in parallel with the library import
-        // above, so it usually lands before the user finishes typing
-        // anything.
-        if (!biasLocation) {
-          getUserLocation().then((userLocation) => {
-            if (cancelled || !element || !userLocation) return;
-            element.locationRestriction = boundsAround(userLocation, NEARBY_RESTRICTION_DEGREES);
-          });
-        }
-
-        element.addEventListener("gmp-select", async (event) => {
-          const place = event.placePrediction.toPlace();
-          await place.fetchFields({
-            fields: ["displayName", "formattedAddress", "location", "id"],
-          });
-          if (!place.location) return;
-          onChangeRef.current({
-            name: place.displayName ?? "",
-            address: place.formattedAddress ?? "",
-            lat: place.location.lat(),
-            lng: place.location.lng(),
-            googlePlaceId: place.id,
-          });
-        });
-        element.addEventListener("gmp-error", () => setError(true));
-
-        containerRef.current.appendChild(element);
-      })
-      .catch(() => setError(true));
-
+    getUserLocation().then((loc) => {
+      if (!cancelled && loc) setGpsLocation(loc);
+    });
     return () => {
       cancelled = true;
-      element?.remove();
     };
-    // Rebuilt when the pin bias is added/cleared (e.g. the "Using the spot
-    // you pinned" banner's X button) so the bias stays correct; otherwise
-    // stable across re-renders like onChange (tracked via onChangeRef).
+  }, [biasLocation]);
+
+  const center = biasLocation ?? gpsLocation ?? UTAH_COUNTY_CENTER;
+  const trimmed = query.trim();
+
+  useEffect(() => {
+    if (trimmed.length < MIN_QUERY_LENGTH) return;
+    const requestId = ++requestIdRef.current;
+
+    const timer = setTimeout(async () => {
+      setLoading(true);
+      try {
+        const { AutocompleteSuggestion, AutocompleteSessionToken } = await loadPlacesLibrary();
+        sessionTokenRef.current ??= new AutocompleteSessionToken();
+
+        const search = async (wide: boolean) => {
+          const { suggestions } = await AutocompleteSuggestion.fetchAutocompleteSuggestions({
+            input: trimmed,
+            sessionToken: sessionTokenRef.current!,
+            origin: center,
+            includedPrimaryTypes: RESTAURANT_TYPES,
+            includedRegionCodes: ["us"],
+            ...(wide
+              ? { locationBias: { center, radius: WIDE_BIAS_RADIUS_METERS } }
+              : { locationRestriction: boundsAround(center, NEARBY_RESTRICTION_DEGREES) }),
+          });
+          const mapped = suggestions.flatMap((s): Suggestion[] => {
+            const p = s.placePrediction;
+            if (!p) return [];
+            return [
+              {
+                prediction: p,
+                mainText: p.mainText?.text ?? p.text.text,
+                secondaryText: p.secondaryText?.text ?? "",
+                miles: p.distanceMeters != null ? p.distanceMeters / 1609.34 : null,
+              },
+            ];
+          });
+          // The wide search can pad results with same-named places in other
+          // states; drop those whenever there's a reasonably close match.
+          const isFar = (s: Suggestion) => s.miles != null && s.miles > FAR_AWAY_MILES;
+          return mapped.some((s) => !isFar(s)) ? mapped.filter((s) => !isFar(s)) : mapped;
+        };
+
+        let wide = forceWide || mentionsPlaceName(trimmed);
+        let results = await search(wide);
+        // Nothing nearby matches — look farther out automatically.
+        if (!wide && results.length === 0) {
+          if (requestId !== requestIdRef.current) return;
+          wide = true;
+          results = await search(true);
+        }
+        if (requestId !== requestIdRef.current) return;
+        setSuggestions(results);
+        setShowingWide(wide);
+        setError(null);
+      } catch (e) {
+        if (requestId !== requestIdRef.current) return;
+        setSuggestions([]);
+        setError(/quota/i.test(String(e)) ? "quota" : "other");
+      } finally {
+        if (requestId === requestIdRef.current) setLoading(false);
+      }
+    }, DEBOUNCE_MS);
+
+    return () => clearTimeout(timer);
+    // `center` is compared by value via its coordinates.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [biasLocation?.lat, biasLocation?.lng]);
+  }, [trimmed, forceWide, center.lat, center.lng]);
+
+  async function select(s: Suggestion) {
+    const place = s.prediction.toPlace();
+    await place.fetchFields({
+      fields: ["displayName", "formattedAddress", "location", "id"],
+    });
+    // The session ends once a place's details are fetched; the next search
+    // needs a fresh token.
+    sessionTokenRef.current = null;
+    if (!place.location) return;
+    setQuery("");
+    setSuggestions([]);
+    setForceWide(false);
+    onChange({
+      name: place.displayName ?? s.mainText,
+      address: place.formattedAddress ?? "",
+      lat: place.location.lat(),
+      lng: place.location.lng(),
+      googlePlaceId: place.id,
+    });
+  }
 
   if (value) return <SelectedRestaurantCard restaurant={value} onClear={() => onChange(null)} />;
 
+  const active = trimmed.length >= MIN_QUERY_LENGTH;
+  const visibleSuggestions = active ? suggestions : [];
+
   return (
-    <div className="relative">
-      <div ref={containerRef} />
-      {error && (
-        <p className="mt-2 text-sm text-danger">
-          Couldn&apos;t load Google Places. Check NEXT_PUBLIC_GOOGLE_PLACES_API_KEY.
+    <div className="space-y-2">
+      <div className="relative">
+        <Search size={18} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
+        <input
+          type="text"
+          inputMode="search"
+          autoComplete="off"
+          placeholder="Search restaurants (add a city to look farther away)"
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            if (!e.target.value.trim()) setForceWide(false);
+          }}
+          className="w-full rounded-lg border border-border bg-background py-2.5 pl-10 pr-10 text-base outline-none focus:border-accent"
+        />
+        {loading && active && (
+          <Loader2 size={18} className="absolute right-3 top-1/2 -translate-y-1/2 animate-spin text-muted" />
+        )}
+      </div>
+
+      {active && error && (
+        <p className="text-sm text-danger">
+          {error === "quota"
+            ? "Google's daily search limit has been reached. Raise the Places API quota in Google Cloud, or try again tomorrow."
+            : "Couldn't reach Google Places. Check your connection and try again."}
         </p>
+      )}
+
+      {active && !error && (visibleSuggestions.length > 0 || !loading) && (
+        <ul className="overflow-hidden rounded-xl border border-border bg-surface">
+          {visibleSuggestions.map((s) => (
+            <li key={s.prediction.placeId} className="border-b border-border last:border-b-0">
+              <button
+                type="button"
+                onClick={() => select(s)}
+                className="flex w-full items-center gap-3 px-3 py-2.5 text-left active:bg-background"
+              >
+                <MapPin size={16} className="shrink-0 text-muted" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-semibold">{s.mainText}</span>
+                  {s.secondaryText && <span className="block truncate text-xs text-muted">{s.secondaryText}</span>}
+                </span>
+                {s.miles != null && (
+                  <span className="shrink-0 text-xs text-muted">{formatMiles(s.miles)}</span>
+                )}
+              </button>
+            </li>
+          ))}
+          {visibleSuggestions.length === 0 && !loading && (
+            <li className="px-3 py-2.5 text-sm text-muted">No restaurants found. Try adding the city name.</li>
+          )}
+          {!showingWide && !loading && (
+            <li>
+              <button
+                type="button"
+                onClick={() => setForceWide(true)}
+                className="w-full px-3 py-2.5 text-left text-sm font-medium text-accent"
+              >
+                Not here? Search farther away
+              </button>
+            </li>
+          )}
+        </ul>
       )}
     </div>
   );
+}
+
+function formatMiles(miles: number) {
+  return miles < 10 ? `${miles.toFixed(1)} mi` : `${Math.round(miles)} mi`;
 }
 
 function ManualRestaurantEntry({
