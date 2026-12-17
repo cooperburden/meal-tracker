@@ -12,9 +12,12 @@ export const maxDuration = 30;
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const SERVER_INFO = { name: "meal-tracker", title: "Meal Tracker", version: "1.0.0" };
 const INSTRUCTIONS =
-  "Logs Cooper and Tia's restaurant meals to their meal tracker map. To log a meal: search_restaurant, " +
-  "confirm the location if ambiguous, then log_meal. Ask who ate, who paid (when both ate) and what each " +
-  "person had if the user didn't say.";
+  "Logs Cooper and Tia's restaurant meals to their meal tracker map. To log a meal: search_restaurant, make " +
+  "sure the location is the one the user means, then log_meal. Never guess a location: if more than one could " +
+  "match, or a chain was named without an area, ask the user which one and list the addresses. If the " +
+  "restaurant isn't on Google Maps, search the web for its address, confirm it with the user, then log it by " +
+  "restaurant_name + address. Ask who ate, who paid (when both ate) and what each person had if the user " +
+  "didn't say.";
 
 type JsonRpcId = string | number | null;
 interface JsonRpcRequest {

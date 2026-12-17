@@ -39,6 +39,8 @@ Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/bui
 
 `/api/mcp/[secret]` is an MCP server that lets Claude log restaurant meals by chat, as another way in next to the Add Meal form. Its tools: `search_restaurant`, `log_meal`, `list_recent_meals` and `delete_meal`. Meals are saved through the same `createMeal()` helper as the form, so they get the same pin, restaurant and item rows.
 
+Claude is told to log only once the location is unambiguous, and to ask which one when several could match. For a restaurant Google Maps doesn't list, Claude can find its address on the web, confirm it with you, and log it by `restaurant_name` + `address`; the pin is placed by looking up that address (or from `lat`/`lng` if given).
+
 Setup:
 
 1. In Vercel, add these environment variables and redeploy:

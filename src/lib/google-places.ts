@@ -72,7 +72,36 @@ export async function getPlace(placeId: string): Promise<SelectedRestaurant | nu
   const res = await fetch(`https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`, {
     headers: { "X-Goog-Api-Key": apiKey(), "X-Goog-FieldMask": FIELDS.join(",") },
   });
-  if (res.status === 404) return null;
+  // 400 = malformed id, 404 = unknown id.
+  if (res.status === 400 || res.status === 404) return null;
   if (!res.ok) throw await googleError(res);
   return toRestaurant((await res.json()) as GooglePlace);
+}
+
+/**
+ * Turns a street address into coordinates, for a restaurant Google Places
+ * doesn't list (found some other way, e.g. a web search). Returns null if
+ * Google can't place the address.
+ */
+export async function geocodeAddress(
+  address: string
+): Promise<{ lat: number; lng: number; formattedAddress: string } | null> {
+  const res = await fetch("https://places.googleapis.com/v1/places:searchText", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Goog-Api-Key": apiKey(),
+      "X-Goog-FieldMask": "places.formattedAddress,places.location",
+    },
+    body: JSON.stringify({ textQuery: address, maxResultCount: 1 }),
+  });
+  if (!res.ok) throw await googleError(res);
+  const data = (await res.json()) as { places?: GooglePlace[] };
+  const place = data.places?.[0];
+  if (!place?.location) return null;
+  return {
+    lat: place.location.latitude,
+    lng: place.location.longitude,
+    formattedAddress: place.formattedAddress ?? address,
+  };
 }

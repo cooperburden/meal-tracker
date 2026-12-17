@@ -2,7 +2,8 @@ import "server-only";
 import { revalidatePath } from "next/cache";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { createMeal, storagePathFromPublicUrl, type NewMealItem } from "@/lib/meal-mutations";
-import { getPlace, searchPlaces } from "@/lib/google-places";
+import { geocodeAddress, getPlace, searchPlaces } from "@/lib/google-places";
+import type { SelectedRestaurant } from "@/lib/meal-types";
 import type { ItemCategory, Person, WhoAte } from "@/lib/supabase/types";
 
 // Tools exposed to Claude through /api/mcp/[secret]. They're another way in
@@ -71,11 +72,17 @@ const searchRestaurant: ToolDefinition = {
   name: "search_restaurant",
   title: "Search for a restaurant",
   description:
-    "Find a restaurant on Google Maps to log a meal at. Include the city or area in the query when known " +
-    "(e.g. \"Cafe Rio Lehi\", \"Chick-fil-A University Pkwy Orem\"); otherwise results are biased toward Utah County. " +
-    "Returns candidates with a place_id to pass to log_meal, whether each location already has a pin on the map, " +
-    "and items previously ordered at that restaurant, so you can reuse their exact names. If more than one " +
-    "location could match, ask the user which one before logging.",
+    "Find a restaurant on Google Maps to log a meal at. Include the city, street or area the user named " +
+    "(e.g. \"Cafe Rio Lehi\", \"Chick-fil-A University Pkwy Orem\"); with no area, results are biased toward Utah " +
+    "County. Returns candidates with a place_id for log_meal, their full addresses, whether each location already " +
+    "has a pin on the map, and items previously ordered at that restaurant, so you can reuse their exact names.\n\n" +
+    "Choosing the location: only use a result without asking when it is the single result that clearly matches " +
+    "both the restaurant and the area the user named. If several locations could match, the user gave no area " +
+    "for a chain, or the closest match is a different name or city than they said, ask the user which one, " +
+    "listing the candidates' names and addresses. Never guess.\n\n" +
+    "If no result is the right place, search again with a different wording or area. If it still isn't found, " +
+    "it may not be on Google Maps: search the web for the restaurant's street address, show the user what you " +
+    "found and ask them to confirm, then call log_meal with restaurant_name and address instead of place_id.",
   inputSchema: {
     type: "object",
     properties: {
@@ -87,7 +94,14 @@ const searchRestaurant: ToolDefinition = {
   async run(args) {
     const query = requiredString(args.query, "query");
     const places = await searchPlaces(query);
-    if (places.length === 0) return { results: [], message: "No restaurants found. Try adding the city." };
+    if (places.length === 0) {
+      return {
+        results: [],
+        message:
+          "No places found. Try different wording or add the city. If it still isn't found, search the web for " +
+          "its address, confirm it with the user, and log with restaurant_name + address.",
+      };
+    }
 
     const db = getSupabaseAdmin();
     const { data: known } = await db
@@ -100,6 +114,12 @@ const searchRestaurant: ToolDefinition = {
     for (const name of new Set(places.map((p) => p.name))) itemsByName.set(name, await pastItems(name));
 
     return {
+      result_count: places.length,
+      reminder:
+        places.length > 1
+          ? "More than one result: unless exactly one clearly matches the restaurant AND the area the user " +
+            "named, ask the user which location before logging."
+          : "Check that this is the restaurant and area the user named before logging; if not, ask.",
       results: places.map((p) => ({
         place_id: p.googlePlaceId,
         name: p.name,
@@ -111,20 +131,84 @@ const searchRestaurant: ToolDefinition = {
   },
 };
 
+/**
+ * The restaurant for log_meal: a Google place by id, or a name + address for
+ * a place Google doesn't list. Manual places get the same `manual:` id the
+ * Add Meal form's manual entry uses, so repeat visits share one pin.
+ */
+async function resolveRestaurant(args: Args): Promise<SelectedRestaurant> {
+  const placeId = optionalString(args.place_id, "place_id");
+  const name = optionalString(args.restaurant_name, "restaurant_name");
+  const address = optionalString(args.address, "address");
+
+  if (placeId) {
+    if (name || address) {
+      throw new ToolInputError("Give either place_id, or restaurant_name + address, not both");
+    }
+    const place = await getPlace(placeId);
+    if (!place) throw new ToolInputError("Google doesn't recognize that place_id. Search again.");
+    return place;
+  }
+
+  if (!name || !address) {
+    throw new ToolInputError(
+      "Identify the restaurant with place_id from search_restaurant, or with both restaurant_name and address"
+    );
+  }
+
+  let lat: number;
+  let lng: number;
+  let formattedAddress = address;
+  if (args.lat !== undefined || args.lng !== undefined) {
+    lat = Number(args.lat);
+    lng = Number(args.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+      throw new ToolInputError("lat and lng must both be valid coordinates");
+    }
+    if (lat === 0 && lng === 0) throw new ToolInputError("lat/lng 0,0 isn't a real location");
+  } else {
+    const found = await geocodeAddress(address);
+    if (!found) {
+      throw new ToolInputError(
+        "Couldn't find that address on the map. Check it with the user, or pass lat and lng."
+      );
+    }
+    ({ lat, lng, formattedAddress } = found);
+  }
+
+  const slug = `${name}|${address}`.toLowerCase().trim().replace(/\s+/g, "-");
+  return { name, address: formattedAddress, lat, lng, googlePlaceId: `manual:${slug}` };
+}
+
 const logMeal: ToolDefinition = {
   name: "log_meal",
   title: "Log a restaurant meal",
   description:
-    "Save a restaurant meal to the meal tracker, the same as the Add Meal form. Call search_restaurant first to get " +
-    "the place_id; the pin is placed from Google's location for that place. If the restaurant already has a pin, " +
-    "the meal is added to it. who_ate is Cooper, Tia or Both; paid_by is required when both ate. Each item belongs to " +
-    "the person who ate it. Use names from past_items when they match. Prices are optional. Before saving, confirm " +
-    "the details with the user if anything was unclear. You can't add photos here; they can add them later with " +
-    "Edit in the app.",
+    "Save a restaurant meal to the meal tracker, the same as the Add Meal form. Identify the restaurant one of " +
+    "two ways:\n" +
+    "1. place_id from search_restaurant (preferred). The pin uses Google's location for that place.\n" +
+    "2. restaurant_name + address, only for a restaurant search_restaurant can't find, with an address you " +
+    "found (e.g. by web search) and the user confirmed. Give the full street address with city and state. " +
+    "The pin is placed by looking up the address; pass lat and lng too if you have them from a reliable source.\n" +
+    "Only log once the location is unambiguous; if you had to choose between locations, the user must have " +
+    "confirmed which one. If the restaurant already has a pin, the meal is added to it.\n\n" +
+    "who_ate is Cooper, Tia or Both; paid_by is required when both ate. Each item belongs to the person who ate " +
+    "it. Use names from past_items when they match. Prices are optional. Confirm the details with the user if " +
+    "anything was unclear. Photos can't be added here; they can add them later with Edit in the app.",
   inputSchema: {
     type: "object",
     properties: {
-      place_id: { type: "string", description: "place_id from search_restaurant." },
+      place_id: { type: "string", description: "place_id from search_restaurant. Omit when using restaurant_name + address." },
+      restaurant_name: {
+        type: "string",
+        description: "Only without place_id: the restaurant's name, for a place Google Maps doesn't list.",
+      },
+      address: {
+        type: "string",
+        description: "Only without place_id: full street address, city and state, confirmed by the user.",
+      },
+      lat: { type: "number", description: "Optional, with restaurant_name + address: latitude of the restaurant." },
+      lng: { type: "number", description: "Optional, with restaurant_name + address: longitude of the restaurant." },
       who_ate: { type: "string", enum: WHO_ATE },
       paid_by: { type: "string", enum: PEOPLE, description: "Required when who_ate is Both. Ignored otherwise." },
       items: {
@@ -149,11 +233,10 @@ const logMeal: ToolDefinition = {
         description: "Who is logging this meal (the person you're talking to). Defaults to Cooper.",
       },
     },
-    required: ["place_id", "who_ate", "items"],
+    required: ["who_ate", "items"],
   },
   annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   async run(args) {
-    const placeId = requiredString(args.place_id, "place_id");
     const whoAte = oneOf(args.who_ate, WHO_ATE, "who_ate");
     const paidBy = whoAte === "Both" ? oneOf(args.paid_by, PEOPLE, "paid_by (required when both ate)") : null;
     const loggedBy = args.logged_by === undefined ? "Cooper" : oneOf(args.logged_by, PEOPLE, "logged_by");
@@ -186,8 +269,7 @@ const logMeal: ToolDefinition = {
       };
     });
 
-    const restaurant = await getPlace(placeId);
-    if (!restaurant) throw new ToolInputError("Google doesn't recognize that place_id. Search again.");
+    const restaurant = await resolveRestaurant(args);
 
     const { mealId } = await createMeal({ loggedBy, restaurant, date, whoAte, paidBy, notes, items });
     revalidatePath("/", "layout");
@@ -197,6 +279,7 @@ const logMeal: ToolDefinition = {
       meal_id: mealId,
       restaurant: restaurant.name,
       address: restaurant.address,
+      pin_source: restaurant.googlePlaceId.startsWith("manual:") ? "address lookup" : "Google Maps place",
       date,
       who_ate: whoAte,
       paid_by: paidBy,
