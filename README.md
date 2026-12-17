@@ -34,3 +34,16 @@ You can check out [the Next.js GitHub repository](https://github.com/vercel/next
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
 
 Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+
+## Logging meals from Claude (MCP)
+
+`/api/mcp/[secret]` is an MCP server that lets Claude log restaurant meals by chat, as another way in next to the Add Meal form. Its tools: `search_restaurant`, `log_meal`, `list_recent_meals` and `delete_meal`. Meals are saved through the same `createMeal()` helper as the form, so they get the same pin, restaurant and item rows.
+
+Setup:
+
+1. In Vercel, add these environment variables and redeploy:
+   - `MCP_SECRET`: a long random string, at least 16 characters. It's the only credential, so treat the connector URL like a password.
+   - `GOOGLE_PLACES_SERVER_KEY` (recommended): a Google API key with Places API (New) enabled and no HTTP-referrer restriction. Without it, the server falls back to `NEXT_PUBLIC_GOOGLE_PLACES_API_KEY`, which Google refuses from a server if that key is restricted to the site's referrers.
+2. In Claude: Settings → Connectors → Add custom connector, with the URL `https://<your-site>/api/mcp/<MCP_SECRET>`.
+
+If `MCP_SECRET` isn't set, the endpoint returns 404.

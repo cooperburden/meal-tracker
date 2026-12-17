@@ -1,7 +1,8 @@
 import "server-only";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import type { SelectedRestaurant } from "@/lib/meal-types";
-import type { ItemCategory } from "@/lib/supabase/types";
+import { ensureRestaurantPhoto } from "@/lib/restaurant-photo";
+import type { ItemCategory, Person, WhoAte } from "@/lib/supabase/types";
 
 export async function getOrCreateRestaurant(name: string): Promise<string> {
   const db = getSupabaseAdmin();
@@ -87,4 +88,75 @@ export function storagePathFromPublicUrl(url: string): string | null {
   const idx = url.indexOf(marker);
   if (idx === -1) return null;
   return decodeURIComponent(url.slice(idx + marker.length));
+}
+
+export interface NewMealItem {
+  person: Person;
+  category: ItemCategory;
+  name: string;
+  price: number | null;
+}
+
+export interface NewMeal {
+  loggedBy: Person;
+  restaurant: SelectedRestaurant;
+  date: string;
+  whoAte: WhoAte;
+  paidBy: Person | null;
+  notes: string | null;
+  items: NewMealItem[];
+}
+
+/**
+ * Writes one restaurant meal: restaurant + location (the map pin) are reused
+ * or created, then the meal row and its items. Shared by the Add Meal form
+ * and the MCP `log_meal` tool so both write exactly the same rows. Callers
+ * validate input first; this throws on any database error.
+ */
+export async function createMeal(input: NewMeal): Promise<{ mealId: string; restaurantId: string }> {
+  const db = getSupabaseAdmin();
+
+  const { data: loggedInUser, error: userError } = await db
+    .from("users")
+    .select("id")
+    .eq("name", input.loggedBy)
+    .single();
+  if (userError || !loggedInUser) throw userError ?? new Error("User not found");
+
+  const restaurantId = await getOrCreateRestaurant(input.restaurant.name);
+  const locationId = await getOrCreateLocation(restaurantId, input.restaurant);
+
+  // Best-effort thumbnail fetch — not awaited, shouldn't slow down saving.
+  ensureRestaurantPhoto(restaurantId, input.restaurant.googlePlaceId).catch(() => {});
+
+  const { data: meal, error: mealError } = await db
+    .from("meals")
+    .insert({
+      logged_by_user_id: loggedInUser.id,
+      location_id: locationId,
+      date: input.date,
+      who_ate: input.whoAte,
+      paid_by: input.whoAte === "Both" ? input.paidBy : null,
+      notes: input.notes,
+    })
+    .select("id")
+    .single();
+  if (mealError || !meal) throw mealError ?? new Error("Failed to create meal");
+
+  const itemRows = await Promise.all(
+    input.items.map(async (item) => ({
+      meal_id: meal.id,
+      person: item.person,
+      category: item.category,
+      item_name: item.name,
+      price: item.price,
+      item_master_id: await upsertItemMaster(restaurantId, item.category, item.name, item.price),
+    }))
+  );
+  if (itemRows.length > 0) {
+    const { error: itemsError } = await db.from("meal_items").insert(itemRows);
+    if (itemsError) throw itemsError;
+  }
+
+  return { mealId: meal.id, restaurantId };
 }

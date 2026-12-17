@@ -3,8 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { requireSession } from "@/lib/auth";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { getOrCreateRestaurant, getOrCreateLocation, upsertItemMaster } from "@/lib/meal-mutations";
-import { ensureRestaurantPhoto } from "@/lib/restaurant-photo";
+import { createMeal } from "@/lib/meal-mutations";
 import type { Person, WhoAte } from "@/lib/supabase/types";
 import type { PersonItems, SelectedRestaurant } from "@/lib/meal-types";
 
@@ -40,57 +39,27 @@ export async function saveMeal(
   }
 
   try {
-    const { data: loggedInUser, error: userError } = await db
-      .from("users")
-      .select("id")
-      .eq("name", loggedInAs)
-      .single();
-    if (userError || !loggedInUser) throw userError ?? new Error("User not found");
-
-    const restaurantId = await getOrCreateRestaurant(input.restaurant.name);
-    const locationId = await getOrCreateLocation(restaurantId, input.restaurant);
-
-    // Best-effort thumbnail fetch — not awaited, shouldn't slow down saving.
-    ensureRestaurantPhoto(restaurantId, input.restaurant.googlePlaceId).catch(() => {});
-
-    const { data: meal, error: mealError } = await db
-      .from("meals")
-      .insert({
-        logged_by_user_id: loggedInUser.id,
-        location_id: locationId,
-        date: input.date,
-        who_ate: input.whoAte,
-        paid_by: input.whoAte === "Both" ? input.paidBy : null,
-        notes: input.notes.trim() || null,
-      })
-      .select("id")
-      .single();
-    if (mealError || !meal) throw mealError ?? new Error("Failed to create meal");
-
-    const itemRows = await Promise.all(
-      people.flatMap((person) =>
+    const { mealId } = await createMeal({
+      loggedBy: loggedInAs,
+      restaurant: input.restaurant,
+      date: input.date,
+      whoAte: input.whoAte,
+      paidBy: input.whoAte === "Both" ? input.paidBy : null,
+      notes: input.notes.trim() || null,
+      items: people.flatMap((person) =>
         (input.items[person] ?? [])
           .filter((item) => item.name.trim())
-          .map(async (item) => {
-            const name = item.name.trim();
-            const price = item.price.trim() ? Number(item.price) : null;
-            const itemMasterId = await upsertItemMaster(restaurantId, item.category, name, price);
-            return {
-              meal_id: meal.id,
-              person,
-              category: item.category,
-              item_name: name,
-              price,
-              item_master_id: itemMasterId,
-            };
-          })
-      )
-    );
-    const { error: itemsError } = await db.from("meal_items").insert(itemRows);
-    if (itemsError) throw itemsError;
+          .map((item) => ({
+            person,
+            category: item.category,
+            name: item.name.trim(),
+            price: item.price.trim() ? Number(item.price) : null,
+          }))
+      ),
+    });
 
     if (input.photo) {
-      const path = `${meal.id}/${crypto.randomUUID()}.jpg`;
+      const path = `${mealId}/${crypto.randomUUID()}.jpg`;
       const { error: uploadError } = await db.storage
         .from("meal-photos")
         .upload(path, input.photo, { contentType: input.photo.type || "image/jpeg" });
@@ -99,7 +68,7 @@ export async function saveMeal(
       const { data: publicUrl } = db.storage.from("meal-photos").getPublicUrl(path);
       const { error: photoRowError } = await db
         .from("meal_photos")
-        .insert({ meal_id: meal.id, photo_url: publicUrl.publicUrl });
+        .insert({ meal_id: mealId, photo_url: publicUrl.publicUrl });
       if (photoRowError) throw photoRowError;
     }
 
